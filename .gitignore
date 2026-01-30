@@ -1,0 +1,36 @@
+# Data
+src/data/cache/
+data_features.csv
+*.db
+
+# Model artifacts
+models/
+cache/
+
+# Generated outputs
+calibration.png
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Notebooks
+notebooks/.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
