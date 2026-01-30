@@ -9,7 +9,7 @@ cache/
 
 # Generated outputs
 calibration.png
-*.log
+logs/
 
 # Python
 __pycache__/

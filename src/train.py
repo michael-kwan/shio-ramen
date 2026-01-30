@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import pickle
+import sys
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +22,7 @@ from src.models.evaluate import evaluate_predictions, evaluate_by_rank, plot_cal
 from src.models.logreg import LogRegModel, train_logreg
 from src.models.lstm import SumoBoutDataset, SumoLSTM, train_lstm
 
+LOG_DIR = Path("logs")
 CACHE_DIR = Path("cache")
 CSV_PATH = Path("data_features.csv")
 SEQ_CACHE_PATH = CACHE_DIR / "sequences.npz"
@@ -121,6 +124,37 @@ def load_data_from_cache() -> tuple[pd.DataFrame, FeatureBuilder]:
     return df, builder
 
 
+class _TeeWriter:
+    """Write to both stdout and a log file."""
+
+    def __init__(self, log_path: Path):
+        self.terminal = sys.stdout
+        self.log = open(log_path, "w")
+
+    def write(self, msg):
+        self.terminal.write(msg)
+        self.log.write(msg)
+        self.log.flush()
+
+    def flush(self):
+        self.terminal.flush()
+        self.log.flush()
+
+    def close(self):
+        self.log.close()
+
+
+def _setup_logging() -> Path:
+    """Set up tee logging to stdout + timestamped log file. Returns log path."""
+    LOG_DIR.mkdir(exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = LOG_DIR / f"train_{ts}.log"
+    tee = _TeeWriter(log_path)
+    sys.stdout = tee
+    sys.stderr = tee
+    return log_path
+
+
 def _save_builder_state(builder: FeatureBuilder):
     """Pickle builder state needed for sequence building and evaluation."""
     CACHE_DIR.mkdir(exist_ok=True)
@@ -150,6 +184,9 @@ def main():
     parser.add_argument("--rebuild", action="store_true",
                         help="Force rebuild features from scratch (ignore cache)")
     args = parser.parse_args()
+
+    log_path = _setup_logging()
+    print(f"Logging to {log_path}")
 
     Path("models").mkdir(exist_ok=True)
     CACHE_DIR.mkdir(exist_ok=True)
