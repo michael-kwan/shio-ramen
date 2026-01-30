@@ -4,8 +4,10 @@ data_features.csv
 *.db
 
 # Model artifacts
-models/
 cache/
+*.pkl
+*.pt
+*.json
 
 # Generated outputs
 calibration.png
