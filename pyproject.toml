@@ -12,6 +12,7 @@ dependencies = [
     "tqdm>=4.65",
     "matplotlib>=3.7",
     "flask>=2.0",
+    "xgboost>=2.0",
 ]
 
 [project.optional-dependencies]

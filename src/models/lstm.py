@@ -236,6 +236,8 @@ def train_lstm(
     matchup_dim: int | None = None,
     use_attention: bool = False,
     use_transformer: bool = False,
+    use_focal_loss: bool = False,
+    label_smoothing: float = 0.0,
 ) -> nn.Module:
     """Train the LSTM/GRU/GRU-Attention/Transformer model. Returns trained model."""
     from src.models.evaluate import evaluate_predictions
@@ -276,7 +278,11 @@ def train_lstm(
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=3, verbose=False,
     )
-    criterion = nn.BCELoss()
+    if use_focal_loss:
+        from src.models.focal_loss import FocalLoss
+        criterion = FocalLoss(alpha=0.25, gamma=2.0, label_smoothing=label_smoothing)
+    else:
+        criterion = nn.BCELoss()
 
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     best_val_loss = float("inf")
