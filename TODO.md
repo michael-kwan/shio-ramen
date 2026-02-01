@@ -30,6 +30,11 @@
 - [x] Cross-validation instead of single train/val/test split - high priority *(walk_forward_cv in evaluate.py — expanding window, 4 folds from 2021-2024, integrated into train.py)*
 - [x] Calibrate model outputs with Platt scaling or isotonic regression *(calibrate_predictions in evaluate.py, integrated into train.py evaluation)*
 - [x] Try log-blending (blend in log-odds space) instead of linear probability blending *(train.py tries both linear + logodds, picks best on val set; predict.py supports both)*
+- [x] XGBoost gradient-boosted trees on flat features *(src/models/xgboost_model.py — hyperparameter sweep, feature importance)*
+- [x] Temporal Convolutional Network (TCN) with dilated causal convolutions *(src/models/tcn.py — siamese TCN with attention pooling, 3 configs in sweep)*
+- [x] Focal loss for neural models — down-weight easy bouts, focus on close matchups *(src/models/focal_loss.py — alpha=0.25, gamma=2.0, optional label smoothing)*
+- [x] Rikishi2Vec embeddings — asymmetric style+matchup embeddings pretrained on bout outcomes *(src/models/rikishi2vec.py — 16-dim embeddings, MLP+R2V variant)*
+- [x] Stacking ensemble meta-learner over all base model predictions *(src/models/stacking.py — logistic regression meta-learner on prob + logodds features)*
 
 ## Prediction / Inference
 

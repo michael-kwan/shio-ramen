@@ -27,9 +27,6 @@ from src.models.lstm import SumoLSTM, SumoGRUAttention, SumoTransformer
 
 
 # --- Blend config ---
-# Weights learned from validation performance (log-loss).
-# Lower log-loss → higher weight.  LR=0.6568, GRU=0.6597
-# Convert to weights via softmax on negative log-loss.
 BLEND_WEIGHTS_FILE = Path("models/blend_weights.json")
 DEFAULT_LR_WEIGHT = 0.55
 DEFAULT_RNN_WEIGHT = 0.45
@@ -49,10 +46,38 @@ def _load_logreg(path: str = "models/logreg.pkl"):
     return model
 
 
+def _load_xgboost(path: str = "models/xgboost.pkl"):
+    """Load XGBoost model if available."""
+    try:
+        from src.models.xgboost_model import XGBoostModel
+        p = Path(path)
+        if p.exists():
+            model = XGBoostModel()
+            model.load(p)
+            return model
+    except ImportError:
+        pass
+    return None
+
+
+def _load_stacking(path: str = "models/stacking_ensemble.pkl"):
+    """Load stacking ensemble if available."""
+    try:
+        from src.models.stacking import StackingEnsemble
+        p = Path(path)
+        if p.exists():
+            ens = StackingEnsemble()
+            ens.load(p)
+            return ens
+    except Exception:
+        pass
+    return None
+
+
 RNN_SEQ_LEN = 30  # default, overridden by config
 
 def _load_rnn(path: str = "models/lstm_best.pt"):
-    """Load the best RNN model using saved config."""
+    """Load the best sequence model (RNN or TCN) using saved config."""
     global RNN_SEQ_LEN
     config_path = Path("models/lstm_best_config.json")
     use_attention = False
@@ -62,11 +87,26 @@ def _load_rnn(path: str = "models/lstm_best.pt"):
 
     if config_path.exists():
         cfg = json.loads(config_path.read_text())
+        model_type = cfg.get("type", "rnn")
         rnn_type = cfg.get("rnn_type", "gru")
         hidden_dim = cfg.get("hidden_dim", 64)
         use_attention = cfg.get("use_attention", False)
         use_transformer = cfg.get("use_transformer", False)
         RNN_SEQ_LEN = cfg.get("seq_len", 30)
+
+        if model_type == "tcn":
+            from src.models.tcn import SumoTCN
+            model = SumoTCN(
+                input_dim=SEQ_STEP_DIM,
+                hidden_dim=hidden_dim,
+                matchup_dim=len(MATCHUP_FEATURES),
+                num_layers=cfg.get("num_layers", 3),
+                kernel_size=cfg.get("kernel_size", 3),
+                dropout=0.0,
+            )
+            model.load_state_dict(torch.load(path, weights_only=True, map_location="cpu"))
+            model.eval()
+            return model
 
     if use_transformer:
         model = SumoTransformer(
@@ -263,8 +303,11 @@ def _predict_bout(
     match_date: datetime, basho_id: str, day: int,
     prior_matches: list[dict], basho_ids: list[str],
     lr_model=None, rnn_model=None,
+    xgb_model=None, stacking_model=None,
 ) -> dict:
-    """Predict a single bout. Returns dict with prob_lr, prob_rnn, prob_blend."""
+    """Predict a single bout. Returns dict with individual and ensemble probabilities."""
+    import pandas as pd
+
     feats_a = builder.build_rikishi_features(east_id, match_date, basho_id, day, prior_matches, basho_ids)
     feats_b = builder.build_rikishi_features(west_id, match_date, basho_id, day, prior_matches, basho_ids)
     diff = feats_a - feats_b
@@ -274,12 +317,19 @@ def _predict_bout(
     result = {"feats_a": feats_a, "feats_b": feats_b, "matchup": matchup, "bout_vec": bout_vec}
 
     w_lr, w_rnn, blend_method = _load_blend_weights()
-    probs = []
+    base_preds = {}  # for stacking
 
     if lr_model is not None:
         prob_lr = lr_model.predict_proba_single(bout_vec)
         result["prob_lr"] = prob_lr
-        probs.append((w_lr, prob_lr))
+        base_preds["logreg"] = prob_lr
+
+    if xgb_model is not None:
+        bout_df = pd.DataFrame([bout_vec], columns=BOUT_FEATURE_NAMES)
+        bout_df["label"] = 0.0  # dummy
+        prob_xgb = xgb_model.predict_proba(bout_df)[0]
+        result["prob_xgb"] = prob_xgb
+        base_preds["xgboost"] = prob_xgb
 
     if rnn_model is not None:
         seq_a = _build_rich_sequence_single(builder, east_id, match_date, basho_id, prior_matches, seq_len=RNN_SEQ_LEN)
@@ -290,9 +340,9 @@ def _predict_bout(
         with torch.no_grad():
             prob_rnn = rnn_model(sa_t, sb_t, mu_t).item()
         result["prob_rnn"] = prob_rnn
-        probs.append((w_rnn, prob_rnn))
+        base_preds["best_seq"] = prob_rnn
 
-        # MC Dropout confidence interval (enable dropout at inference, sample N times)
+        # MC Dropout confidence interval
         mc_samples = 30
         def _enable_dropout(m):
             for mod in m.modules():
@@ -303,24 +353,47 @@ def _predict_bout(
         with torch.no_grad():
             for _ in range(mc_samples):
                 mc_preds.append(rnn_model(sa_t, sb_t, mu_t).item())
-        rnn_model.eval()  # restore
+        rnn_model.eval()
         mc_arr = np.array(mc_preds)
         result["ci_low"] = float(np.percentile(mc_arr, 5))
         result["ci_high"] = float(np.percentile(mc_arr, 95))
         result["ci_std"] = float(mc_arr.std())
 
-    if probs:
-        total_w = sum(w for w, _ in probs)
-        if blend_method == "logodds" and len(probs) == 2:
-            p1, p2 = probs[0][1], probs[1][1]
-            w1 = probs[0][0] / total_w
-            p1c, p2c = np.clip(p1, 1e-6, 1-1e-6), np.clip(p2, 1e-6, 1-1e-6)
-            lo = w1 * np.log(p1c/(1-p1c)) + (1-w1) * np.log(p2c/(1-p2c))
-            result["prob_blend"] = float(1.0 / (1.0 + np.exp(-lo)))
+    # Use stacking ensemble if available and has required models
+    if stacking_model is not None and len(base_preds) >= 2:
+        stacking_input = {k: np.array([v]) for k, v in base_preds.items()}
+        # Add dummy entries for any models stacking expects but we don't have
+        for name in stacking_model.model_names:
+            if name not in stacking_input:
+                # Use mean of available predictions as fallback
+                fallback = np.mean([v for v in base_preds.values()])
+                stacking_input[name] = np.array([fallback])
+        prob_stack = stacking_model.predict_proba(stacking_input)[0]
+        result["prob_stacking"] = prob_stack
+        result["prob_blend"] = prob_stack
+    elif base_preds:
+        # Fallback to legacy 2-model blend
+        probs = []
+        if "logreg" in base_preds:
+            probs.append((w_lr, base_preds["logreg"]))
+        if "best_seq" in base_preds:
+            probs.append((w_rnn, base_preds["best_seq"]))
+        elif "xgboost" in base_preds:
+            probs.append((w_rnn, base_preds["xgboost"]))
+
+        if probs:
+            total_w = sum(w for w, _ in probs)
+            if blend_method == "logodds" and len(probs) == 2:
+                p1, p2 = probs[0][1], probs[1][1]
+                w1 = probs[0][0] / total_w
+                p1c, p2c = np.clip(p1, 1e-6, 1-1e-6), np.clip(p2, 1e-6, 1-1e-6)
+                lo = w1 * np.log(p1c/(1-p1c)) + (1-w1) * np.log(p2c/(1-p2c))
+                result["prob_blend"] = float(1.0 / (1.0 + np.exp(-lo)))
+            else:
+                result["prob_blend"] = sum(w * p for w, p in probs) / total_w
         else:
-            result["prob_blend"] = sum(w * p for w, p in probs) / total_w
+            result["prob_blend"] = list(base_preds.values())[0]
     else:
-        # Heuristic fallback
         rank_diff = feats_a[3] - feats_b[3]
         result["prob_blend"] = float(1 / (1 + np.exp(rank_diff * 0.05)))
 
@@ -419,14 +492,18 @@ def predict_h2h(name_a: str, name_b: str):
     # Load models
     lr_model = None
     rnn_model = None
+    xgb_model = None
+    stacking_model = None
     logreg_path = Path("models/logreg.pkl")
     rnn_path = Path("models/lstm_best.pt")
     if logreg_path.exists():
         lr_model = _load_logreg()
     if rnn_path.exists():
         rnn_model = _load_rnn()
+    xgb_model = _load_xgboost()
+    stacking_model = _load_stacking()
 
-    if lr_model is None and rnn_model is None:
+    if lr_model is None and rnn_model is None and xgb_model is None:
         print("No trained models found. Train a model first.")
         client.close()
         return
@@ -435,6 +512,7 @@ def predict_h2h(name_a: str, name_b: str):
     result = _predict_bout(
         builder, id_a, id_b, now, latest_basho, 16,
         builder.matches, basho_ids, lr_model, rnn_model,
+        xgb_model, stacking_model,
     )
     t_predict = _time.perf_counter() - t2
 
@@ -451,15 +529,17 @@ def predict_h2h(name_a: str, name_b: str):
     print(f"{'─'*60}")
     if "prob_lr" in result:
         print(f"  Logistic Regression:  P({sn_a} wins) = {result['prob_lr']:.1%}")
+    if "prob_xgb" in result:
+        print(f"  XGBoost:              P({sn_a} wins) = {result['prob_xgb']:.1%}")
     if "prob_rnn" in result:
         ci_str = ""
         if "ci_low" in result:
             ci_str = f"  (90% CI: {result['ci_low']:.1%}–{result['ci_high']:.1%})"
-        print(f"  GRU (rich seq):       P({sn_a} wins) = {result['prob_rnn']:.1%}{ci_str}")
-    if "prob_lr" in result and "prob_rnn" in result:
-        print(f"  Ensemble ({w_lr:.0%}/{w_rnn:.0%}):    P({sn_a} wins) = {result['prob_blend']:.1%}")
+        print(f"  Seq Model:            P({sn_a} wins) = {result['prob_rnn']:.1%}{ci_str}")
+    if "prob_stacking" in result:
+        print(f"  Stacking Ensemble:    P({sn_a} wins) = {result['prob_stacking']:.1%}")
     elif "prob_blend" in result:
-        print(f"  Prediction:           P({sn_a} wins) = {result['prob_blend']:.1%}")
+        print(f"  Ensemble ({w_lr:.0%}/{w_rnn:.0%}):    P({sn_a} wins) = {result['prob_blend']:.1%}")
 
     print(f"\n{'─'*60}")
     print("INFERENCE TIMING")
@@ -508,10 +588,14 @@ def predict_day(basho_id: str, day: int):
 
     lr_model = None
     rnn_model = None
+    xgb_model = None
+    stacking_model = None
     if Path("models/logreg.pkl").exists():
         lr_model = _load_logreg()
     if Path("models/lstm_best.pt").exists():
         rnn_model = _load_rnn()
+    xgb_model = _load_xgboost()
+    stacking_model = _load_stacking()
 
     print(f"\n{'='*60}")
     print(f"Predictions for {basho_id} Day {day}")
@@ -527,7 +611,7 @@ def predict_day(basho_id: str, day: int):
 
         result = _predict_bout(
             builder, east_id, west_id, match_date, basho_id, day,
-            prior, basho_ids, lr_model, rnn_model,
+            prior, basho_ids, lr_model, rnn_model, xgb_model, stacking_model,
         )
         prob = result["prob_blend"]
 
@@ -578,12 +662,16 @@ def predict_basho(basho_id: str, n_simulations: int = 1000):
 
     lr_model = None
     rnn_model = None
+    xgb_model = None
+    stacking_model = None
     if Path("models/logreg.pkl").exists():
         lr_model = _load_logreg()
     if Path("models/lstm_best.pt").exists():
         rnn_model = _load_rnn()
+    xgb_model = _load_xgboost()
+    stacking_model = _load_stacking()
 
-    # Pre-compute probabilities for each bout (deterministic, only randomness is in simulation)
+    # Pre-compute probabilities for each bout
     days: dict[int, list[dict]] = {}
     for m in basho_matches:
         d = m.get("day", 1)
@@ -602,6 +690,7 @@ def predict_basho(basho_id: str, n_simulations: int = 1000):
             result = _predict_bout(
                 builder, eid, wid, match_date, basho_id, d,
                 prior, basho_ids, lr_model, rnn_model,
+                xgb_model, stacking_model,
             )
             bout_probs[(d, eid, wid)] = result["prob_blend"]
 

@@ -23,6 +23,8 @@ from src.predict import (
     _load_blend_weights,
     _load_logreg,
     _load_rnn,
+    _load_xgboost,
+    _load_stacking,
     RNN_SEQ_LEN,
 )
 
@@ -90,20 +92,28 @@ def _init_state(basho_id: str | None = None):
     # Load models
     lr_model = None
     rnn_model = None
+    xgb_model = None
+    stacking_model = None
     if Path("models/logreg.pkl").exists():
         lr_model = _load_logreg()
     if Path("models/lstm_best.pt").exists():
         rnn_model = _load_rnn()
+    xgb_model = _load_xgboost()
+    stacking_model = _load_stacking()
 
     _state["basho_id"] = basho_id
     _state["rikishi"] = rikishi_list
     _state["builder"] = builder
     _state["lr_model"] = lr_model
     _state["rnn_model"] = rnn_model
+    _state["xgb_model"] = xgb_model
+    _state["stacking_model"] = stacking_model
     _state["client"] = client
 
+    models_loaded = [name for name, m in [("LR", lr_model), ("RNN", rnn_model),
+                                            ("XGB", xgb_model), ("Stack", stacking_model)] if m]
     print(f"Webapp ready: {basho_id} banzuke, {len(rikishi_list)} rikishi, "
-          f"LR={'yes' if lr_model else 'no'}, RNN={'yes' if rnn_model else 'no'}")
+          f"models: {', '.join(models_loaded) or 'none'}")
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -400,8 +410,14 @@ async function predict() {
     if (data.prob_lr !== undefined) {
       html += `<div class="stat"><div class="sv">${(data.prob_lr*100).toFixed(1)}%</div><div class="sl">LogReg</div></div>`;
     }
+    if (data.prob_xgb !== undefined) {
+      html += `<div class="stat"><div class="sv">${(data.prob_xgb*100).toFixed(1)}%</div><div class="sl">XGBoost</div></div>`;
+    }
     if (data.prob_rnn !== undefined) {
-      html += `<div class="stat"><div class="sv">${(data.prob_rnn*100).toFixed(1)}%</div><div class="sl">GRU</div></div>`;
+      html += `<div class="stat"><div class="sv">${(data.prob_rnn*100).toFixed(1)}%</div><div class="sl">SeqModel</div></div>`;
+    }
+    if (data.prob_stacking !== undefined) {
+      html += `<div class="stat"><div class="sv">${(data.prob_stacking*100).toFixed(1)}%</div><div class="sl">Stacking</div></div>`;
     }
     html += `</div>`;
 
@@ -447,6 +463,8 @@ def api_predict():
     builder: FeatureBuilder = _state["builder"]
     lr_model = _state.get("lr_model")
     rnn_model = _state.get("rnn_model")
+    xgb_model = _state.get("xgb_model")
+    stacking_model = _state.get("stacking_model")
     basho_id = _state["basho_id"]
 
     now = datetime.now()
@@ -456,13 +474,18 @@ def api_predict():
     result = _predict_bout(
         builder, east_id, west_id, now, basho_id, 16,
         builder.matches, basho_ids, lr_model, rnn_model,
+        xgb_model, stacking_model,
     )
 
     resp = {"prob_blend": float(result["prob_blend"])}
     if "prob_lr" in result:
         resp["prob_lr"] = float(result["prob_lr"])
+    if "prob_xgb" in result:
+        resp["prob_xgb"] = float(result["prob_xgb"])
     if "prob_rnn" in result:
         resp["prob_rnn"] = float(result["prob_rnn"])
+    if "prob_stacking" in result:
+        resp["prob_stacking"] = float(result["prob_stacking"])
     if "ci_low" in result:
         resp["ci_low"] = float(result["ci_low"])
         resp["ci_high"] = float(result["ci_high"])
